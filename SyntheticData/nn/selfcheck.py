@@ -83,6 +83,64 @@ def check_determinism(R, split: str, bundles: int = 1) -> None:
           f"{hashes[0][:16]}… vs {hashes[1][:16]}…")
 
 
+def check_manifest_disk(R, root: Path, mans) -> None:
+    """오라클과 디스크가 같은 사실을 말하는지. 세 가지 실패 modes 를 구분한다.
+
+      missing   : 매니페스트가 있다고 한 파일이 없음
+      mismatch  : 바이트가 달라짐 = 생성 후 무엇인가 바뀌었거나, 스펙 주입이
+                  결정론적이지 않다는 신호 (예: ZIP 헤더 시스템 시각)
+      orphan    : 트리에는 있는데 매니페스트가 모르는 파일 = 채점되지 않는 데이터
+
+    input_yamls/<bundle>/<doc>.yaml 은 의도된 동반 truth 파일이라 관리 대상.
+    """
+    import hashlib
+
+    listed = {f["path"]: f for b in mans for f in b["files"]}
+    managed = {os.path.normpath(str(root / p)) for p in listed}
+    missing, mismatch, orphan, truth_yaml = [], [], [], 0
+    for p, f in listed.items():
+        fp = root / p
+        if not fp.is_file():
+            missing.append(p)
+            continue
+        if hashlib.sha256(fp.read_bytes()).hexdigest() != f.get("sha256"):
+            mismatch.append(p)
+    for dp, _dn, fs in os.walk(root):
+        rel = os.path.relpath(dp, root).replace("\\", "/")
+        for fn in fs:
+            if rel.startswith("input_yamls"):
+                truth_yaml += 1
+                continue
+            if rel == ".":                 # manifest.jsonl / queries / records / REPORT
+                continue
+            full = os.path.normpath(os.path.join(dp, fn))
+            if full not in managed:
+                orphan.append(os.path.relpath(full, root).replace("\\", "/"))
+
+    R.add(f"[{root.name}] 매니페스트↔디스크 정합성",
+          not missing and not mismatch and not orphan,
+          f"docs={len(listed)} missing={len(missing)} sha-mismatch={len(mismatch)} "
+          f"orphan={len(orphan)} input_yaml={truth_yaml}"
+          + (f" · {missing[:2]}{mismatch[:2]}{orphan[:2]}" if (missing or mismatch or orphan) else ""))
+    R.add(f"[{root.name}] truth 파일 수 = 문서 수", truth_yaml == len(listed),
+          f"{truth_yaml} vs {len(listed)}")
+
+    # ZIP 기반 오피스는 헤더 시각이 고정돼야 재현된다(1980-01-01).
+    import zipfile
+    dates = set()
+    for dp, _dn, fs in os.walk(root):
+        for fn in fs:
+            if not fn.endswith((".docx", ".xlsx", ".hwpx")):
+                continue
+            try:
+                with zipfile.ZipFile(os.path.join(dp, fn)) as z:
+                    dates |= {i.date_time for i in z.infolist()}
+            except Exception:
+                dates.add(("READ-FAIL", fn))
+    R.add(f"[{root.name}] ZIP 헤더 시각 고정(재현 빌드)", dates == {(1980, 1, 1, 0, 0, 0)},
+          f"관측: {sorted(dates)[:3]}" if dates != {(1980, 1, 1, 0, 0, 0)} else "1980-01-01")
+
+
 def check_bundle(R, root: Path, b: dict) -> None:
     bid = b["bundle_id"]
     files = b["files"]
@@ -374,11 +432,19 @@ def main() -> int:
               f"{len(mans)} bundles · {tot_files} documents")
         for b in mans:
             check_bundle(R, root, b)
+        check_manifest_disk(R, root, mans)
         check_artifacts(R, root, mans)
         if a.determinism or a.seal:
             check_determinism(R, sp, bundles=1)
     check_coverage(R, all_mans)
     check_gates(R, None, all_mans)
+    # §5.4 봉인 요건: 홀드아웃은 진단 시드·접두어와 분리되어 튜닝에 노출되지 않아야 한다
+    sd = {b["seed"] for b in all_mans if b["split"] == "diag"}
+    sh = {b["seed"] for b in all_mans if b["split"] == "holdout"}
+    if sd and sh:
+        zh = all(b["bundle_id"].startswith("ZH-") for b in all_mans if b["split"] == "holdout")
+        R.add("§5.4 홀드아웃 봉인 (시드 분리 + ZH- 접두어)",
+              sd.isdisjoint(sh) and zh, f"diag={sd} holdout={sh} ZH={zh}")
     ok = R.summary()
     if a.seal:
         print("\nrelease-seal:", "APPROVED" if ok else "REJECTED")

@@ -59,6 +59,31 @@ out/<split>/
 시드는 기획서 고정값: `diag_seed=20260501`, `holdout_seed=20261126`
 (bundle id 접두어 `ZH-`), `LOGIS_EVAL_NOW_MS=1796947200000`.
 
+### out/ 는 커밋하지 않는다 (합성 데이터 = 재생성 가능한 로컬 산출물)
+
+`out/` 은 의도적으로 추적하지 않는다. 리포 최상위 `.gitignore:168` 의 Next.js
+템플릿 잔재 `out` 패턴이 이 디렉터리를 그대로 삼키기 때문에 `git status` 에
+**나타나지 않는다** — 산출물이 없는 것이 아니다(`git check-ignore -v` 로 확인).
+
+v1 `../commerce` · `../trading` 산출물이 커밋되어 있는 것과 일부 다른 점이다.
+여기는 고정 시드 두 개로 **바이트 단위로 재현**되므로(§5.1 불변식 1,
+`selfcheck.py --determinism` 이 그 증명으로 `PASS 421 · FAIL 1 · NEEDS-APP 6`
+중 확정) 65MB 를 히스토리에 넣지 않는 쪽을 택했다. 필요하면 한 번의 실행으로
+되돌아온다.
+
+```bat
+py -3 generate.py --split both    & rem diag 36 bundles · 1,242 문서 / holdout 24 bundles · 829 문서
+```
+
+채점 하네스에 연결할 때는 `out/diag/manifest.jsonl` 을 계획 원본으로 쓴다.
+`../eval/make_plan.py` 는 로컬 절대경로를 박지 않고 리포지토리 루트 기준 상대
+경로를 반환하도록 되어 있어 트리 위치 이동에 안전하다.
+
+재현성에 영향을 주는 함정 하나: ZIP 컨테이너(docx·xlsx·hwpx) 의 로컬 헤더
+`date_time` 기본값은 시스템 시각이다. `emit_office.py:ZIP_EPOCH` 를 1980-01-01
+로 고정한 이유가 그것이고, `selfcheck.py` 의 `ZIP 헤더 시각 고정(재현 빌드)`
+검사가 그 회귀를 잡는다.
+
 ## 세 가지 불변식 (직접 검증했다)
 
 **1. 서브스트림 격리 (§5.1).** `(master_seed, bundle_id, doc_id, layer_tag)` 로

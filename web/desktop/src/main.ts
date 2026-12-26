@@ -6594,8 +6594,8 @@ document.getElementById("btn-download-all-models")?.addEventListener("click", as
 
 document.getElementById("btn-delete-all-models")?.addEventListener("click", async () => {
     if (await ask("Are you sure you want to delete all models? You will need to download them again for offline capabilities.", { title: "Warning", kind: "warning" })) {
-        await invoke("delete_all_models");
-        alert("All models deleted.");
+        const shared = await invoke("delete_all_models");
+        alert(`Models kept by this app were deleted.\n\nModels shared with premium-discount and louis-vision were kept. Delete them here if no app needs them:\n${shared}`);
         updateModelStatusUI();
     }
 });
@@ -7314,7 +7314,8 @@ async function upsertChatMessages(messages: ChatMessage[], mode: 'prepend' | 'ap
             }
         }
         let computedRole = msg.role;
-        if (msg.from && currentSession.address) {
+        // 저장해 둔 질문의 from 은 주소가 아니라 "user" 라는 말입니다. 그때는 함께 저장한 역할이 맞습니다 (아니면 제 질문이 AI 의 말로 보입니다)
+        if (msg.from && msg.from !== "user" && currentSession.address) {
             computedRole = (msg.from.toLowerCase() === currentSession.address.toLowerCase()) ? "user" : "system";
         }
 

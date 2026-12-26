@@ -527,7 +527,7 @@ impl VectorStore {
     pub async fn has_active_task(&self, cc: &str, r#ref: &str) -> Result<bool> {
         let table = self.conn.open_table("tasks").execute().await?;
         // [FIX] Use backticks for 'ref' to avoid reserved keyword conflicts in LanceDB/DataFusion
-        let filter = format!("cc = '{}' AND `ref` = '{}' AND (status = 10 OR status = 1)", cc, r#ref);
+        let filter = format!("cc = '{}' AND `ref` = '{}' AND (status = 10 OR status = 1)", quoted(cc), quoted(r#ref));
         let results = table.query()
             .only_if(filter)
             .limit(1).execute().await?.try_collect::<Vec<_>>().await?;
@@ -748,12 +748,12 @@ impl VectorStore {
         let mut prev_ref = String::new();
         let mut prev_created: i64 = 0;
 
-        if let Ok(res) = table.query()
-            .only_if(format!("task_id = '{}'", task_id))
-            .limit(1)
-            .execute()
-            .await
-        {
+        // The question of the user carries the same task: it stays, and only the bubble of the task is written anew. Without a bubble yet, the
+        // scope is that of the question, and the bubble comes right after it.
+        let bubble = format!("task_id = '{}' AND role = 'system_task'", quoted(task_id));
+        for (of_the_task, after) in [(bubble.clone(), 0), (format!("task_id = '{}'", quoted(task_id)), 1)] {
+            if prev_created > 0 { break; }
+            let Ok(res) = table.query().only_if(of_the_task).limit(1).execute().await else { continue };
             if let Ok(batches) = res.try_collect::<Vec<_>>().await {
                 for b in batches {
                     if b.num_rows() == 0 { continue; }
@@ -773,13 +773,13 @@ impl VectorStore {
                     prev_cc      = ccs.value(0).to_string();
                     prev_bcc     = bccs.value(0).to_string();
                     prev_ref     = refs.value(0).to_string();
-                    prev_created = crs.value(0);
+                    prev_created = crs.value(0) + after;
                     break;
                 }
             }
         }
 
-        table.delete(&format!("task_id = '{}'", task_id)).await?;
+        table.delete(&bubble).await?;
 
         if let Some(t) = text {
             self.add_message_at(
@@ -795,18 +795,19 @@ impl VectorStore {
 
     pub async fn delete_message_by_task_id(&self, task_id: &str) -> Result<()> {
         let table = self.conn.open_table("talks").execute().await?;
-        table.delete(&format!("task_id = '{}'", task_id)).await?;
+        // The question of a task has an id of its own ("search_1_query"), and that is what the page names when somebody deletes it
+        table.delete(&format!("task_id = '{0}' OR id = '{0}'", quoted(task_id))).await?;
         Ok(())
     }
 
     pub async fn update_task_status(&self, id: &str, status: i32) -> Result<()> {
         let table = self.conn.open_table("tasks").execute().await?;
         if status == 9 || status == 6 || status == 3 {
-            table.delete(&format!("id = '{}'", id)).await?;
+            table.delete(&format!("id = '{}'", quoted(id))).await?;
         } else {
             // [FIX] 실제로 DB의 status 값을 업데이트하여 중복 실행 방지
             table.update()
-                .only_if(format!("id = '{}'", id))
+                .only_if(format!("id = '{}'", quoted(id)))
                 .column("status", status.to_string())
                 .execute()
                 .await?;
@@ -852,7 +853,7 @@ impl VectorStore {
     pub async fn delete_item(&self, table_name: &str, id: &str) -> Result<()> {
         let target = Self::resolve_table(table_name);
         let table = self.conn.open_table(target).execute().await?;
-        table.delete(&format!("id = '{}'", id)).await?;
+        table.delete(&format!("id = '{}'", quoted(id))).await?;
         crate::utils::score_dynamics::presence_forget(id);
 
         // 🌟 [PHASE D] 연관 청크 동시 삭제 + Sparse 인덱스 tombstone
@@ -1193,6 +1194,11 @@ impl VectorStore {
                             }
                             if k == "status" {
                                 crate::logic::parse_status(t) as f64
+                            } else if k == "rating" {
+                                match crate::utils::canonical::rating_of(t) {
+                                    Some(v) => v,
+                                    None => continue,
+                                }
                             } else if let Some(ms) = iso_to_epoch_ms(t) {
                                 ms as f64
                             } else if crate::utils::ai_utils::numeric_run_count(&crate::utils::canonical::number_text(t)) > 1 {
@@ -1284,7 +1290,7 @@ impl VectorStore {
             Ok(t) => t,
             Err(_) => return (None, None),
         };
-        let batches = match table.query().only_if(format!("id = '{}'", id)).limit(1).execute().await {
+        let batches = match table.query().only_if(format!("id = '{}'", quoted(id))).limit(1).execute().await {
             Ok(r) => r.try_collect::<Vec<_>>().await.unwrap_or_default(),
             Err(_) => return (None, None),
         };
@@ -1410,7 +1416,15 @@ impl VectorStore {
             .get("data")
             .and_then(|v| v.as_str())
             .map_or(false, |s| s.len() > 50);
+        let mut first_seen: i64 = 0;
         if let Some(doc) = self.get_item_by_id(target, &final_id).await? {
+            // The same content under another envelope is as old as it was, and so is one that comes without a digest: nothing says that it is new. A
+            // paper that takes the place of the stub another one left for its number, or that was read anew, is new: the page asks for the ten newest
+            // records when a reading is done, and would not find it.
+            let stored_digest = serde_json::from_str::<Value>(&doc.json_data).ok().and_then(|v| v.get("digest").and_then(|d| d.as_str()).map(str::to_string));
+            if new_digest.is_empty() || stored_digest.as_deref() == Some(new_digest.as_str()) {
+                first_seen = doc.created_at_ts;
+            }
             let envelope_same = doc.r#type == type_
                 && doc.from == resolve_envelope_field(from, &data_val, "from")
                 && doc.to == resolve_envelope_field(to, &data_val, "to")
@@ -1569,7 +1583,7 @@ impl VectorStore {
             .unwrap_or(false);
         let presence_id = final_id.clone();
 
-        let _ = table.delete(&format!("id = '{}'", final_id)).await;
+        let _ = table.delete(&format!("id = '{}'", quoted(&final_id))).await;
         let mut final_data = data_val.clone();
         if let Some(blob_base64) = final_data.get("data").and_then(|v| v.as_str()) {
             if blob_base64.len() > 50 {
@@ -1621,7 +1635,7 @@ impl VectorStore {
         let created_at = src.get("created_at")
             .and_then(|v| v.as_i64())
             .filter(|v| *v > 0)
-            .unwrap_or(wall_now);
+            .unwrap_or(if first_seen > 0 { first_seen } else { wall_now });
         let env_from = resolve_envelope_field(from, &final_data, "from");
         let env_to   = resolve_envelope_field(to,   &final_data, "to");
         let env_cc   = resolve_envelope_field(cc,   &final_data, "cc");
@@ -1782,7 +1796,7 @@ impl VectorStore {
         let mut migrated = 0usize;
         let tables = ["items", "users", "pages"];
         for table in tables {
-            let filter = format!("`to` = '{}'", old_to);
+            let filter = format!("`to` = '{}'", quoted(old_to));
             let docs = self.get_all_items(table, 5000, 0, Some(filter)).await.unwrap_or_default();
             for doc in docs {
                 let mut data: Value = serde_json::from_str(&doc.json_data).map(logis_schema::json_order::sorted).unwrap_or(json!({}));
@@ -2346,7 +2360,7 @@ impl VectorStore {
     pub async fn get_item_by_id(&self, table_name: &str, id: &str) -> Result<Option<TradeDocument>> {
         let target = Self::resolve_table(table_name);
         let table = self.conn.open_table(target).execute().await?;
-        let results = table.query().only_if(format!("id = '{}'", id)).limit(1).execute().await?.try_collect::<Vec<_>>().await?;
+        let results = table.query().only_if(format!("id = '{}'", quoted(id))).limit(1).execute().await?.try_collect::<Vec<_>>().await?;
         if results.is_empty() || results[0].num_rows() == 0 { return Ok(None); }
 
         let docs = Self::batch_to_docs(&results[0]);
@@ -2676,6 +2690,17 @@ impl VectorStore {
     }
 
     pub async fn find_item_by_property(&self, table_name: &str, property: &str, value: &Value) -> Result<Option<(String, Value)>> {
+        self.find_item_within(table_name, "", property, value).await
+    }
+
+    /// 한 팀이 한 사이트에서 모은 기록에서만 찾습니다. `/admin/event/view?id=ev303` 같은 주소의 뒷부분은 같은 쇼핑몰 프로그램을
+    /// 쓰는 가게마다 똑같아서, 사이트를 가리지 않으면 두 가게의 기록이 하나로 합쳐집니다.
+    pub async fn find_item_of_site(&self, table_name: &str, team: &str, site: &str, property: &str, value: &Value) -> Result<Option<(String, Value)>> {
+        let within = format!("`to` = '{}' AND cc = '{}' AND ", team.replace('\'', "''"), site.replace('\'', "''"));
+        self.find_item_within(table_name, &within, property, value).await
+    }
+
+    async fn find_item_within(&self, table_name: &str, within: &str, property: &str, value: &Value) -> Result<Option<(String, Value)>> {
         let target = Self::resolve_table(table_name);
         let table = self.conn.open_table(target).execute().await?;
 
@@ -2695,16 +2720,17 @@ impl VectorStore {
             _ => escaped_val.clone(),
         };
 
-        let prefilter = format!("data LIKE '%{}%'", needle);
+        let prefilter = format!("{}data LIKE '%{}%'", within, needle);
 
         let batches = match table.query().only_if(prefilter.clone()).limit(500).execute().await {
             Ok(res) => res.try_collect::<Vec<_>>().await.unwrap_or_default(),
             Err(_) => {
                 println!("[STORE] ⚠️ key-scoped prefilter failed ({}). Falling back to value-only ILIKE.", prefilter);
-                let loose = format!("data ILIKE '%{}%'", escaped_val);
+                let loose = format!("{}data ILIKE '%{}%'", within, escaped_val);
                 match table.query().only_if(loose).limit(500).execute().await {
                     Ok(res) => res.try_collect::<Vec<_>>().await.unwrap_or_default(),
-                    Err(_) => table.query().limit(2000).execute().await?.try_collect::<Vec<_>>().await?,
+                    Err(_) if within.is_empty() => table.query().limit(2000).execute().await?.try_collect::<Vec<_>>().await?,
+                    Err(e) => return Err(e.into()),
                 }
             }
         };
@@ -2840,7 +2866,7 @@ impl VectorStore {
         mode: Option<&str>,
     ) -> Result<()> {
         let table = self.conn.open_table("item_chunks").execute().await?;
-        let _ = table.delete(&format!("chunk_id = '{}'", chunk_id)).await;
+        let _ = table.delete(&format!("chunk_id = '{}'", quoted(chunk_id))).await;
         let safe_vector = match vector {
             Some(v) if v.len() == logis_schema::embed_space::EMBED_DIM => {
                 let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -3156,26 +3182,19 @@ impl VectorStore {
 
     pub async fn delete_chunks_by_item(&self, item_id: &str) -> Result<()> {
         let table = self.conn.open_table("item_chunks").execute().await?;
-        table.delete(&format!("item_id = '{}'", item_id)).await?;
+        table.delete(&format!("item_id = '{}'", quoted(item_id))).await?;
         Ok(())
     }
 
     pub async fn count_chunks_by_item(&self, item_id: &str) -> Result<usize> {
         let table = self.conn.open_table("item_chunks").execute().await?;
-        let results = table.query()
-            .only_if(format!("item_id = '{}'", item_id))
-            .limit(1)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-
-        let mut count = 0usize;
-        for batch in results {
-            count += batch.num_rows();
-        }
-        Ok(count)
+        Ok(table.count_rows(Some(format!("item_id = '{}'", quoted(item_id)))).await?)
     }
+}
+
+/// A value inside the quotes of a filter. "o'brien-1" ended the filter at its own quote, so the row could be written but never found again.
+fn quoted(value: &str) -> String {
+    value.replace('\'', "''")
 }
 
 pub fn json_property_needle(property: &str, value: &Value) -> String {

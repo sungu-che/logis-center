@@ -137,7 +137,9 @@ pub fn lang_code_of(lang: &str) -> String {
     let hit = LANG_NAME_CODES
         .iter()
         .find(|(name, _)| l.starts_with(*name))
-        .or_else(|| LANG_NAME_CODES.iter().find(|(name, _)| !name.is_ascii() && l.contains(*name)));
+        .or_else(|| LANG_NAME_CODES.iter().find(|(name, _)| !name.is_ascii() && l.contains(*name)))
+        // "Traditional Chinese": 언어의 이름이 앞에 서지 않아도 낱말로 들어 있으면 그 언어입니다
+        .or_else(|| LANG_NAME_CODES.iter().find(|(name, _)| l.split(|c: char| !c.is_alphanumeric()).any(|word| word == *name)));
     if let Some((_, code)) = hit {
         if *code == "zh" && (l.contains("tradition") || l.contains('繁') || l.contains("hant")) {
             return "zh-tw".to_string();
@@ -487,7 +489,7 @@ pub fn get_localized_page_type(page_type: &str, lang: &str) -> String {
         "ar" => match page_type { "order" => "طلب", "goods" => "منتج", "tracking" => "تتبع", "review" => "مراجعة", "coupon" | "event" => "حدث", _ => "مستند" },
         "ta" => match page_type { "order" => "ஆர்டர்", "goods" => "தயாரிப்பு", "tracking" => "கண்காணிப்பு", "review" => "விமர்சனம்", "coupon" | "event" => "நிகழ்வு", _ => "ஆவணம்" },
         "te" => match page_type { "order" => "ఆర్డర్", "goods" => "ఉత్పత్తి", "tracking" => "ట్రాకింగ్", "review" => "సమీక్ష", "coupon" | "event" => "ఈవెంట్", _ => "పత్రం" },
-        "kn" => match page_type { "order" => "ಆರడರ್", "goods" => "ಉತ್ಪನ್ನ", "tracking" => "ಟ್ರ್ಯಾಕಿಂಗ್", "review" => "ವಿಮರ್ಶೆ", "coupon" | "event" => "ಈವೆಂಟ್", _ => "ಡಾಕ್ಯುಮೆಂಟ್" },
+        "kn" => match page_type { "order" => "ಆರ್ಡರ್", "goods" => "ಉತ್ಪನ್ನ", "tracking" => "ಟ್ರ್ಯಾಕಿಂಗ್", "review" => "ವಿಮರ್ಶೆ", "coupon" | "event" => "ಈವೆಂಟ್", _ => "ಡಾಕ್ಯುಮೆಂಟ್" },
         "gu" => match page_type { "order" => "ઓરડર", "goods" => "ઉત્પાદન", "tracking" => "ટ્રેકિંગ", "review" => "સમીક્ષા", "coupon" | "event" => "ઇવેન્ટ", _ => "દસ્તાવેજ" },
         _ => match page_type { "order" => "order", "goods" => "product", "tracking" => "tracking", "review" => "review", "coupon" | "event" => "event", _ => "document" },
     };
@@ -768,6 +770,7 @@ pub fn get_list_schema_fields(page_type: &str, _href: &str, lang: &str) -> Vec<(
             add("quantity", "Number", "quantity ordered count", "");
             add("amount", "Number", "order total amount payment", "");
             add("shipping_fee", "Number", "shipping fee cost", "");
+            add("discount", "Number", "discount coupon reduction", "");
         },
         "coupon" | "event" => {
             add("id,link", "", "id link", "");
@@ -785,6 +788,8 @@ pub fn get_list_schema_fields(page_type: &str, _href: &str, lang: &str) -> Vec<(
             add("status", "String", "status state", "");
             add("name", "String", "name reviewer author", "");
             add("title", "String", "title subject product", "");
+            add("goods", "Array of Objects [ { title:String, link:String, id:String } ]", "goods product item reviewed", "");
+            add("rating", "Number", "rating stars score", "");
             add("completed", "Boolean", "completed purchased", "");
             add("registration_date", "String", "date registration time", "");
         },
@@ -1037,6 +1042,7 @@ pub fn get_detail_schema_fields(page_type: &str, _href: &str, lang: &str) -> Vec
             add("title", "String", "title product name", "");
             add("registration_date", "String", "date registration", "");
             add("shipping_date", "String", "date shipping dispatch", "");
+            add("delivered_at", "String", "date delivered arrival", "");
             add("sender_name", "String", "sender seller name", "");
             add("sender_address", "String", "sender address location", "");
             add("sender_phone", "String", "sender phone contact", "");
@@ -1120,6 +1126,7 @@ pub fn get_detail_schema_fields(page_type: &str, _href: &str, lang: &str) -> Vec
             add("quantity", "Number", "quantity ordered count", "");
             add("amount", "Number", "order total amount payment", "");
             add("shipping_fee", "Number", "shipping fee cost", "");
+            add("discount", "Number", "discount coupon reduction", "");
         },
         "coupon" | "event" => {
             add("id,link", "", "id link", "");
@@ -1148,6 +1155,8 @@ pub fn get_detail_schema_fields(page_type: &str, _href: &str, lang: &str) -> Vec
             add("status", "String", "status state", "");
             add("name", "String", "name reviewer author", "");
             add("title", "String", "title subject product", "");
+            add("goods", "Array of Objects [ { title:String, link:String, id:String } ]", "goods product item reviewed", "");
+            add("rating", "Number", "rating stars score", "");
             add("completed", "Boolean", "completed purchased", "");
             add("registration_date", "String", "date registration time", "");
         },
